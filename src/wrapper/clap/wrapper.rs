@@ -125,6 +125,7 @@ pub struct Wrapper<P: ClapPlugin> {
     /// APIs only deal in logical pixels.
     editor_scaling_factor: AtomicF32,
 
+    is_activated: AtomicBool,
     is_processing: AtomicBool,
     /// The current IO configuration, modified through the `clap_plugin_audio_ports_config`
     /// extension. Initialized to the plugin's first audio IO configuration.
@@ -389,22 +390,19 @@ impl<P: ClapPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
                     }
                 }
             }
-            Task::LatencyChanged => match &*self.host_latency.borrow() {
-                Some(host_latency) => {
-                    nih_debug_assert!(is_gui_thread);
+            Task::LatencyChanged => {
+                nih_debug_assert!(is_gui_thread);
 
-                    // XXX: The CLAP docs mention that you should request a restart if this happens
-                    //      while the plugin is activated (which is not entirely the same thing as
-                    //      is processing, but we'll treat it as the same thing). In practice just
-                    //      calling the latency changed function also seems to work just fine.
-                    if self.is_processing.load(Ordering::SeqCst) {
-                        unsafe_clap_call! { &*self.host_callback=>request_restart(&*self.host_callback) };
-                    } else {
-                        unsafe_clap_call! { host_latency=>changed(&*self.host_callback) };
-                    }
+                // Per the CLAP latency extension specification, latency is only allowed to change
+                // during `clap_plugin::activate()`. Once activated (even if `stop_processing()` has
+                // already run), the plugin must request a restart instead of calling
+                // `clap_host_latency::changed()`.
+                if self.is_activated.load(Ordering::SeqCst) {
+                    unsafe_clap_call! { &*self.host_callback=>request_restart(&*self.host_callback) };
+                } else if let Some(host_latency) = &*self.host_latency.borrow() {
+                    unsafe_clap_call! { host_latency=>changed(&*self.host_callback) };
                 }
-                None => nih_debug_assert_failure!("Host does not support the latency extension"),
-            },
+            }
             Task::VoiceInfoChanged => match &*self.host_voice_info.borrow() {
                 Some(host_voice_info) => {
                     nih_debug_assert!(is_gui_thread);
@@ -543,6 +541,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             editor_handle: Mutex::new(None),
             editor_scaling_factor: AtomicF32::new(1.0),
 
+            is_activated: AtomicBool::new(false),
             is_processing: AtomicBool::new(false),
             current_audio_io_layout: AtomicCell::new(
                 P::AUDIO_IO_LAYOUTS.first().copied().unwrap_or_default(),
@@ -1891,8 +1890,25 @@ impl<P: ClapPlugin> Wrapper<P> {
 
         // NOTE: This needs to be dropped after the `plugin` lock to avoid deadlocks
         let mut init_context = wrapper.make_init_context();
-        let mut plugin = wrapper.plugin.lock();
-        if plugin.initialize(&audio_io_layout, &buffer_config, &mut init_context) {
+        let initialized = {
+            let mut plugin = wrapper.plugin.lock();
+            plugin.initialize(&audio_io_layout, &buffer_config, &mut init_context)
+        };
+
+        // Handle latency updates from `Plugin::initialize()` synchronously while still inside
+        // `clap_plugin::activate()` so we don't schedule a deferred `Task::LatencyChanged` that
+        // would fire after `is_activated` becomes true and trigger a spurious host restart.
+        if let Some(samples) = init_context.pending_requests.latency_changed.take() {
+            let old_latency = wrapper.current_latency.swap(samples, Ordering::SeqCst);
+            if old_latency != samples {
+                if let Some(host_latency) = &*wrapper.host_latency.borrow() {
+                    unsafe_clap_call! { host_latency=>changed(&*wrapper.host_callback) };
+                }
+            }
+        }
+        drop(init_context);
+
+        if initialized {
             // NOTE: `Plugin::reset()` is called in `clap_plugin::start_processing()` instead of in
             //       this function
 
@@ -1903,6 +1919,7 @@ impl<P: ClapPlugin> Wrapper<P> {
 
             // Also store this for later, so we can reinitialize the plugin after restoring state
             wrapper.current_buffer_config.store(Some(buffer_config));
+            wrapper.is_activated.store(true, Ordering::SeqCst);
 
             true
         } else {
@@ -1914,6 +1931,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         check_null_ptr!((), plugin, (*plugin).plugin_data);
         let wrapper = &*((*plugin).plugin_data as *const Self);
 
+        wrapper.is_activated.store(false, Ordering::SeqCst);
         wrapper.plugin.lock().deactivate();
     }
 
